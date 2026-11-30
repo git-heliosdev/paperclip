@@ -124,6 +124,7 @@ const projectFields = {
 
 export const createProjectSchema = z.object({
   idempotencyKey: z.string().trim().min(1).max(255).optional(),
+  reviewPolicy: z.literal("web_delivery").optional(),
   ...projectFields,
   workspace: createProjectWorkspaceSchema.optional(),
   repositoryIds: z.array(z.string().regex(/^\d+$/)).optional(),

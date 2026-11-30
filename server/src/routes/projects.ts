@@ -527,7 +527,12 @@ export function projectRoutes(db: Db) {
           if (prior.details?.fingerprint !== fingerprint) throw conflict("Project idempotency key was used with different inputs");
           const project = await projectService(tx as unknown as Db).getById(prior.entityId);
           if (!project) throw conflict("Previously created project is no longer available");
-          return { project, publication: null, duplicate: true };
+          const recordedReviewers = prior.details?.reviewerIds;
+          const reviewAccess = reviewPolicy && prior.details?.reviewPolicy === reviewPolicy &&
+            Array.isArray(recordedReviewers) && recordedReviewers.length === 5
+            ? { policy: reviewPolicy, grantedAtCreate: recordedReviewers.length }
+            : undefined;
+          return { project, publication: null, duplicate: true, reviewAccess };
         }
       }
       if (runContext && !museActor) mutationRunContext = await projectToolContext(tx as unknown as Db, req.actor, true);
@@ -571,16 +576,22 @@ export function projectRoutes(db: Db) {
           ...(reviewPolicy ? { reviewPolicy, reviewerIds } : {}),
         },
       });
-      return { project: hydrated ?? project, publication: activity.publication, duplicate: false };
+      return {
+        project: hydrated ?? project,
+        publication: activity.publication,
+        duplicate: false,
+        reviewAccess: reviewPolicy ? { policy: reviewPolicy, grantedAtCreate: reviewerIds.length } : undefined,
+      };
     });
     if (result.publication) publishActivity(result.publication);
     if (result.project.env) await secretsSvc.syncEnvBindingsForTarget?.(companyId, { targetType: "project", targetId: result.project.id }, result.project.env);
-    if (result.duplicate) { res.status(200).json(result.project); return; }
+    const response = result.reviewAccess ? { ...result.project, reviewAccess: result.reviewAccess } : result.project;
+    if (result.duplicate) { res.status(200).json(response); return; }
     const telemetryClient = getTelemetryClient();
     if (telemetryClient) {
       trackProjectCreated(telemetryClient);
     }
-    res.status(result.duplicate ? 200 : 201).json(result.project);
+    res.status(201).json(response);
   });
 
   router.patch("/projects/:id", validate(updateProjectSchema), async (req, res) => {

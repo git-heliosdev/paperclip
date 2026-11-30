@@ -59,6 +59,27 @@ import { secretService } from "../services/secrets.js";
 const WORKSPACE_CONTROL_OUTPUT_MAX_CHARS = 256 * 1024;
 const SHARED_WORKSPACE_STOP_AND_RESTART_ACTIONS = new Set(["stop", "restart"]);
 
+const webDeliveryReviewPolicySchema = z.object({
+  companyId: z.string().uuid(),
+  designAgentId: z.string().uuid(),
+  reviewers: z.object({
+    growth: z.string().uuid(),
+    brand: z.string().uuid(),
+    editorial: z.string().uuid(),
+    mobile: z.string().uuid(),
+    testing: z.string().uuid(),
+  }).strict(),
+}).strict();
+
+function webDeliveryReviewPolicy() {
+  const rawPolicy = process.env.PAPERCLIP_WEB_DELIVERY_REVIEW_POLICY;
+  try {
+    return webDeliveryReviewPolicySchema.parse(JSON.parse(rawPolicy ?? "null"));
+  } catch {
+    throw forbidden("Web delivery project review policy is unavailable");
+  }
+}
+
 export function projectRoutes(db: Db) {
   const router = Router();
   router.use(skillAccessRequestContext);
@@ -237,11 +258,16 @@ export function projectRoutes(db: Db) {
     project: { id: string; companyId: string; visibility: string },
     runIssue: typeof issues.$inferSelect | null,
     actorAgentId: string | null,
-  ) {
+    reviewPolicy?: "web_delivery",
+  ): Promise<string[]> {
+    const deny = () => {
+      if (reviewPolicy) throw forbidden("Web delivery review requires the configured Design to Delivery handoff");
+      return [];
+    };
     const deliveryAgentId = process.env.PAPERCLIP_PROJECT_PROVISIONING_AGENT_ID?.trim();
     if (!deliveryAgentId || project.visibility !== "private" || !runIssue?.parentId ||
       !runIssue.createdByAgentId || !runIssue.responsibleUserId || actorAgentId !== deliveryAgentId ||
-      runIssue.assigneeAgentId !== deliveryAgentId) return;
+      runIssue.assigneeAgentId !== deliveryAgentId) return deny();
     const [parent] = await dbOrTx.select({
       id: issues.id,
       assigneeAgentId: issues.assigneeAgentId,
@@ -251,18 +277,46 @@ export function projectRoutes(db: Db) {
       eq(issues.companyId, project.companyId),
     )).limit(1).for("no key update");
     if (!parent || parent.assigneeAgentId !== runIssue.createdByAgentId ||
-      parent.responsibleUserId !== runIssue.responsibleUserId) return;
+      parent.responsibleUserId !== runIssue.responsibleUserId) return deny();
     const [requestingAgent] = await dbOrTx.select({ id: agents.id }).from(agents).where(and(
       eq(agents.id, parent.assigneeAgentId),
       eq(agents.companyId, project.companyId),
     )).limit(1);
-    if (!requestingAgent) return;
+    if (!requestingAgent) return deny();
+
+    let reviewerIds: string[] = [];
+    if (reviewPolicy) {
+      const policy = webDeliveryReviewPolicy();
+      if (policy.companyId !== project.companyId || runIssue.companyId !== project.companyId ||
+          policy.designAgentId !== requestingAgent.id) return deny();
+      reviewerIds = Object.values(policy.reviewers);
+      const principals = new Set([deliveryAgentId, requestingAgent.id, ...reviewerIds]);
+      if (principals.size !== 7) {
+        throw forbidden("Web delivery project review roster is invalid");
+      }
+      const reviewers = await dbOrTx.select({ id: agents.id }).from(agents).where(and(
+        eq(agents.companyId, project.companyId),
+        inArray(agents.id, reviewerIds),
+      )).for("key share");
+      if (reviewers.length !== reviewerIds.length) {
+        throw forbidden("Web delivery project review roster is unavailable in this organization");
+      }
+    }
     await ensureProjectAccessMember(dbOrTx, {
       companyId: project.companyId,
       projectId: project.id,
       subjectType: "agent",
       subjectId: requestingAgent.id,
     });
+    for (const subjectId of reviewerIds) {
+      await ensureProjectAccessMember(dbOrTx, {
+        companyId: project.companyId,
+        projectId: project.id,
+        subjectType: "agent",
+        subjectId,
+      });
+    }
+    return reviewerIds;
   }
 
   async function enrichProjectAccessMembers(rows: Array<typeof projectAccessMembers.$inferSelect>) {
@@ -399,10 +453,17 @@ export function projectRoutes(db: Db) {
       repositoryIds?: string[];
     };
 
-    const { workspace, repositoryIds, repositoryUrls, idempotencyKey, ...projectData } = req.body as CreateProjectPayload & { idempotencyKey?: string; repositoryUrls?: string[] };
+    const { workspace, repositoryIds, repositoryUrls, idempotencyKey, reviewPolicy, ...projectData } = req.body as CreateProjectPayload & {
+      idempotencyKey?: string;
+      repositoryUrls?: string[];
+      reviewPolicy?: "web_delivery";
+    };
     projectData.privacyOwnerUserId = req.actor.type === "board" ? req.actor.userId ?? null : req.actor.type === "agent" ? req.actor.onBehalfOfUserId ?? null : null;
     const runContext = req.actor.type === "agent" && req.actor.source === "agent_jwt" && req.actor.runId
       ? await projectToolContext(db, req.actor, true) : null;
+    if (reviewPolicy && (projectData.visibility !== "private" || !idempotencyKey || !runContext)) {
+      throw forbidden("Web delivery review requires private, run-scoped, idempotent project creation");
+    }
     await assertProjectEnvironmentSelection(
       companyId,
       readProjectPolicyEnvironmentId(projectData.executionWorkspacePolicy),
@@ -426,7 +487,7 @@ export function projectRoutes(db: Db) {
     const urlRepositories = (repositoryUrls ?? []).map(normalizeProjectRepositoryUrl);
     const repositories = repositoryIds ? await selectedRepositories(req, companyId, repositoryIds) : null;
     const actor = getActorInfo(req);
-    const fingerprint = createHash("sha256").update(JSON.stringify({ projectData, workspace, repositoryIds, repositoryUrls })).digest("hex");
+    const fingerprint = createHash("sha256").update(JSON.stringify({ projectData, workspace, repositoryIds, repositoryUrls, reviewPolicy })).digest("hex");
     const receiptKey = idempotencyKey ? `project:${companyId}:${actor.actorId}:${runContext?.issue.id ?? "board"}:${idempotencyKey}` : null;
     const result = await db.transaction(async (tx) => {
       let mutationRunContext = runContext;
@@ -472,13 +533,15 @@ export function projectRoutes(db: Db) {
       if (runContext && !museActor) mutationRunContext = await projectToolContext(tx as unknown as Db, req.actor, true);
       const service = projectService(tx as unknown as Db);
       const project = repositories ? await service.createWithRepositories(companyId, projectData, repositories) : await service.create(companyId, projectData);
+      let reviewerIds: string[] = [];
       if (project.visibility === "private") {
         await addActorAsPrivateProjectPrincipal(req, project, tx as unknown as Db);
-        await addProvisioningParentAgentAsPrivateProjectPrincipal(
+        reviewerIds = await addProvisioningParentAgentAsPrivateProjectPrincipal(
           tx as unknown as Db,
           project,
           mutationRunContext?.issue ?? null,
           req.actor.type === "agent" ? req.actor.agentId : null,
+          reviewPolicy,
         );
       }
       const attachedUrls = new Set((repositories ?? []).map(repo => repo.url.toLowerCase()));
@@ -505,6 +568,7 @@ export function projectRoutes(db: Db) {
           workspaceId: createdWorkspace?.id ?? null,
           envKeys: project.env ? Object.keys(project.env).sort() : [],
           ...(receiptKey ? { idempotencyKey: receiptKey, fingerprint } : {}),
+          ...(reviewPolicy ? { reviewPolicy, reviewerIds } : {}),
         },
       });
       return { project: hydrated ?? project, publication: activity.publication, duplicate: false };

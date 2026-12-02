@@ -97,9 +97,15 @@ try {
   }
 
   phase = 'normal native create, project-only roster and replay';
-  const first = await create(seed.delivery, 'positive');
+  const workspace = { name: 'Fixture source', repoUrl: 'https://github.com/fixture/private-website' };
+  const omitted = await create(seed.delivery, 'positive', { workspace, reviewPolicy: undefined });
+  assert.equal(omitted?.isError, true);
+  assert.match(omitted?.content?.[0]?.text ?? '', /requires reviewPolicy/);
+  assert.equal((await projects('positive')).length, 0);
+
+  const first = await create(seed.delivery, 'positive', { workspace });
   assert.equal(first?.isError ?? false, false, first?.content?.[0]?.text?.slice(0, 220));
-  const [[project], replay] = await Promise.all([projects('positive'), create(seed.delivery, 'positive')]);
+  const [[project], replay] = await Promise.all([projects('positive'), create(seed.delivery, 'positive', { workspace })]);
   assert.equal(replay?.isError ?? false, false, replay?.content?.[0]?.text?.slice(0, 220));
   assert(project?.id);
   assert.equal((await projects('positive')).length, 1);
@@ -127,13 +133,13 @@ try {
     assert.equal(denied?.isError, true);
     assert.equal((await projects(key)).length, 0);
   }
-  const changed = await create(seed.delivery, 'positive', { reviewPolicy: undefined });
+  const changed = await create(seed.delivery, 'positive', { workspace, reviewPolicy: undefined });
   assert.equal(changed?.isError, true);
   assert.equal((await projects('positive')).length, 1);
   await expectRoster(project.id, [provisionerId, seed.design.agent, ...reviewerIds]);
   await expectRoster(otherProject.id, [provisionerId, seed.design.agent]);
   console.log(JSON.stringify({ result: 'pass', realProjectMcp: true, reviewerCount: 5,
-    projectOnly: true, idempotentReplay: true, protectedProjectRollback: true }));
+    missingPolicyRejectedBeforeCommit: true, projectOnly: true, idempotentReplay: true, protectedProjectRollback: true }));
 } catch (error) {
   console.error(JSON.stringify({ result: 'fail', phase, error: String(error.message).slice(0, 340), code: error.code ?? null }));
   process.exit(1);

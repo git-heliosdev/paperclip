@@ -259,6 +259,7 @@ export function projectRoutes(db: Db) {
     runIssue: typeof issues.$inferSelect | null,
     actorAgentId: string | null,
     reviewPolicy?: "web_delivery",
+    repositoryBound = false,
   ): Promise<string[]> {
     const deny = () => {
       if (reviewPolicy) throw forbidden("Web delivery review requires the configured Design to Delivery handoff");
@@ -283,6 +284,14 @@ export function projectRoutes(db: Db) {
       eq(agents.companyId, project.companyId),
     )).limit(1);
     if (!requestingAgent) return deny();
+
+    if (!reviewPolicy && repositoryBound && !runIssue.projectId &&
+        process.env.PAPERCLIP_WEB_DELIVERY_REVIEW_POLICY?.trim()) {
+      const policy = webDeliveryReviewPolicy();
+      if (policy.companyId === project.companyId && policy.designAgentId === requestingAgent.id) {
+        throw unprocessable('Private web delivery bootstrap requires reviewPolicy: "web_delivery". Resubmit the same project request with this policy.');
+      }
+    }
 
     let reviewerIds: string[] = [];
     if (reviewPolicy) {
@@ -547,6 +556,7 @@ export function projectRoutes(db: Db) {
           mutationRunContext?.issue ?? null,
           req.actor.type === "agent" ? req.actor.agentId : null,
           reviewPolicy,
+          Boolean(workspace?.repoUrl || repositories?.length || urlRepositories.length),
         );
       }
       const attachedUrls = new Set((repositories ?? []).map(repo => repo.url.toLowerCase()));
